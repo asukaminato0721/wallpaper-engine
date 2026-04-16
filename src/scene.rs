@@ -1,4 +1,5 @@
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -39,7 +40,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub scene: Option<PathBuf>,
     #[arg(long)]
-    pub we_project: Option<PathBuf>,
+    pub we_project: Option<String>,
     #[arg(long, value_enum)]
     pub preset: Option<Preset>,
     #[arg(long)]
@@ -201,8 +202,8 @@ impl SceneRuntime {
         if let Some(path) = args.scene.as_ref() {
             return Self::from_scene_file(path);
         }
-        if let Some(path) = args.we_project.as_ref() {
-            return Self::from_we_project(path);
+        if let Some(selector) = args.we_project.as_deref() {
+            return Self::from_we_project_selector(selector);
         }
 
         Ok(Self::from_source(load_source_from_cli(args)?))
@@ -298,7 +299,8 @@ impl SceneRuntime {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let source = match project.kind.as_str() {
+        let kind = project.kind.to_ascii_lowercase();
+        let source = match kind.as_str() {
             "video" => {
                 let file = project
                     .file
@@ -346,11 +348,11 @@ impl SceneRuntime {
             idle_timeout: Some(Duration::from_secs(300)),
             speed: 1.0,
             saturation: 1.0,
-            interactive: project.kind == "web",
+            interactive: kind == "web",
             accent: Color::from_str("#6be3ff")?,
             accent_secondary: Color::from_str("#8b5cf6")?,
             background: Color::from_str("#07111e")?,
-            tint_strength: if project.kind == "video" { 0.08 } else { 0.15 },
+            tint_strength: if kind == "video" { 0.08 } else { 0.15 },
             pause_when_fullscreen: true,
             muted: false,
             paused: false,
@@ -365,6 +367,11 @@ impl SceneRuntime {
         }
 
         Ok(runtime)
+    }
+
+    fn from_we_project_selector(selector: &str) -> Result<Self> {
+        let path = resolve_we_project_selector(selector)?;
+        Self::from_we_project(&path)
     }
 
     pub fn frame_interval(&self) -> Duration {
@@ -533,6 +540,14 @@ struct WeProject {
 #[derive(Debug, Deserialize)]
 struct WeGeneral {
     properties: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone)]
+struct WeCandidate {
+    workshop_id: String,
+    project_path: PathBuf,
+    title: String,
+    search_text: String,
 }
 
 fn load_source_from_cli(args: &RunArgs) -> Result<SourceRuntime> {
@@ -1175,6 +1190,140 @@ fn extract_color_property(properties: &JsonValue, keys: &[&str]) -> Option<Color
         }
     }
     None
+}
+
+fn resolve_we_project_selector(selector: &str) -> Result<PathBuf> {
+    let selector_path = Path::new(selector);
+    if selector_path.exists() {
+        if selector_path.is_dir() {
+            let project = selector_path.join("project.json");
+            if project.is_file() {
+                return Ok(project);
+            }
+            bail!(
+                "Wallpaper Engine project directory {} does not contain project.json",
+                selector_path.display()
+            );
+        }
+        return Ok(selector_path.to_path_buf());
+    }
+
+    let workshop_root = default_we_workshop_root();
+    let candidates = scan_we_projects(&workshop_root)?;
+    if candidates.is_empty() {
+        bail!(
+            "no Wallpaper Engine Workshop projects found under {}",
+            workshop_root.display()
+        );
+    }
+
+    let trimmed = selector.trim();
+    if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        if let Some(candidate) = candidates.iter().find(|candidate| candidate.workshop_id == trimmed) {
+            return Ok(candidate.project_path.clone());
+        }
+        bail!(
+            "no Workshop project with id {} found under {}",
+            trimmed,
+            workshop_root.display()
+        );
+    }
+
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<&WeCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.search_text.contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [candidate] => Ok(candidate.project_path.clone()),
+        [] => bail!(
+            "no Wallpaper Engine project title matching {:?} found under {}",
+            selector,
+            workshop_root.display()
+        ),
+        many => {
+            let preview = many
+                .iter()
+                .take(8)
+                .map(|candidate| {
+                    format!(
+                        "{} | {} | {}",
+                        candidate.workshop_id,
+                        candidate.title,
+                        candidate.project_path.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "multiple Wallpaper Engine projects matched {:?}. Use a workshop id or exact path.\n{}",
+                selector,
+                preview
+            );
+        }
+    }
+}
+
+fn scan_we_projects(root: &Path) -> Result<Vec<WeCandidate>> {
+    let app_dir = root.join("431960");
+    if !app_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&app_dir)
+        .with_context(|| format!("failed to read {}", app_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+
+        let workshop_id = entry.file_name().to_string_lossy().to_string();
+        let project_path = path.join("project.json");
+        if !project_path.is_file() {
+            continue;
+        }
+
+        let (title, search_text) = read_we_project_metadata(&project_path)
+            .unwrap_or_else(|_| (workshop_id.clone(), workshop_id.to_ascii_lowercase()));
+        candidates.push(WeCandidate {
+            workshop_id,
+            project_path,
+            title,
+            search_text,
+        });
+    }
+
+    candidates.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
+    Ok(candidates)
+}
+
+fn read_we_project_metadata(path: &Path) -> Result<(String, String)> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let project: WeProject = serde_json::from_str(&text)
+        .with_context(|| format!("invalid Wallpaper Engine project {}", path.display()))?;
+    let title = project
+        .title
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| project.file.clone())
+        .unwrap_or_else(|| {
+            path.parent()
+                .and_then(|parent| parent.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown".into())
+        });
+    let search_text = format!("{} {}", title, project.file.unwrap_or_default()).to_ascii_lowercase();
+    Ok((title, search_text))
+}
+
+fn default_we_workshop_root() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/share/Steam/steamapps/workshop/content")
 }
 
 fn parse_we_color_value(value: &JsonValue) -> Option<Color> {
