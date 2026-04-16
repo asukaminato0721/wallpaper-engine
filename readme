@@ -1,1 +1,7 @@
-a minimal wallpaper engine for wayland
+A minimal wallpaper engine for kde + wayland
+
+make sure you have wallpaper engine installed, and download some wallpapers.
+
+cargo run -r
+
+right click on the panel, Change Wallpaper.
