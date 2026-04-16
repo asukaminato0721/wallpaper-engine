@@ -288,7 +288,7 @@ impl SceneRuntime {
         })
     }
 
-    fn from_we_project(path: &Path) -> Result<Self> {
+    pub fn from_we_project(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| {
             format!("failed to read Wallpaper Engine project {}", path.display())
         })?;
@@ -359,9 +359,10 @@ impl SceneRuntime {
         };
 
         if let Some(fps) = project.fps
-            && fps > 0 {
-                runtime.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-            }
+            && fps > 0
+        {
+            runtime.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        }
         if let Some(general) = project.general.as_ref() {
             runtime.apply_we_general(general);
         }
@@ -384,36 +385,6 @@ impl SceneRuntime {
 
     pub fn set_pause_when_fullscreen(&mut self, enabled: bool) {
         self.pause_when_fullscreen = enabled;
-    }
-
-    pub fn interactive(&self) -> bool {
-        self.interactive
-    }
-
-    pub fn set_interactive(&mut self, enabled: bool) {
-        self.interactive = enabled;
-    }
-
-    pub fn idle_preset(&self) -> Option<Preset> {
-        self.idle_preset
-    }
-
-    pub fn set_idle_preset(&mut self, preset: Option<Preset>) {
-        self.idle_preset = preset;
-        if preset.is_some() && self.idle_timeout.is_none() {
-            self.idle_timeout = Some(Duration::from_secs(300));
-        }
-    }
-
-    pub fn current_preset(&self) -> Option<Preset> {
-        match &self.source {
-            SourceRuntime::Preset(source) => Some(source.preset),
-            _ => None,
-        }
-    }
-
-    pub fn set_preset(&mut self, preset: Preset) {
-        self.source = SourceRuntime::Preset(PresetSource { preset });
     }
 
     pub fn muted(&self) -> bool {
@@ -543,11 +514,11 @@ struct WeGeneral {
 }
 
 #[derive(Debug, Clone)]
-struct WeCandidate {
-    workshop_id: String,
-    project_path: PathBuf,
-    title: String,
-    search_text: String,
+pub struct WeCandidate {
+    pub workshop_id: String,
+    pub project_path: PathBuf,
+    pub title: String,
+    pub search_text: String,
 }
 
 fn load_source_from_cli(args: &RunArgs) -> Result<SourceRuntime> {
@@ -840,7 +811,7 @@ impl VideoSource {
             .caps(&caps)
             .max_buffers(1)
             .drop(true)
-            .sync(false)
+            .sync(true)
             .build();
         let pipeline = gst::ElementFactory::make("playbin")
             .property("uri", uri.as_str())
@@ -1219,7 +1190,10 @@ fn resolve_we_project_selector(selector: &str) -> Result<PathBuf> {
 
     let trimmed = selector.trim();
     if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
-        if let Some(candidate) = candidates.iter().find(|candidate| candidate.workshop_id == trimmed) {
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.workshop_id == trimmed)
+        {
             return Ok(candidate.project_path.clone());
         }
         bail!(
@@ -1264,15 +1238,15 @@ fn resolve_we_project_selector(selector: &str) -> Result<PathBuf> {
     }
 }
 
-fn scan_we_projects(root: &Path) -> Result<Vec<WeCandidate>> {
+pub fn scan_we_projects(root: &Path) -> Result<Vec<WeCandidate>> {
     let app_dir = root.join("431960");
     if !app_dir.is_dir() {
         return Ok(Vec::new());
     }
 
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(&app_dir)
-        .with_context(|| format!("failed to read {}", app_dir.display()))?
+    for entry in
+        fs::read_dir(&app_dir).with_context(|| format!("failed to read {}", app_dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
@@ -1296,13 +1270,17 @@ fn scan_we_projects(root: &Path) -> Result<Vec<WeCandidate>> {
         });
     }
 
-    candidates.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
+    candidates.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    });
     Ok(candidates)
 }
 
 fn read_we_project_metadata(path: &Path) -> Result<(String, String)> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let text =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let project: WeProject = serde_json::from_str(&text)
         .with_context(|| format!("invalid Wallpaper Engine project {}", path.display()))?;
     let title = project
@@ -1315,11 +1293,12 @@ fn read_we_project_metadata(path: &Path) -> Result<(String, String)> {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "unknown".into())
         });
-    let search_text = format!("{} {}", title, project.file.unwrap_or_default()).to_ascii_lowercase();
+    let search_text =
+        format!("{} {}", title, project.file.unwrap_or_default()).to_ascii_lowercase();
     Ok((title, search_text))
 }
 
-fn default_we_workshop_root() -> PathBuf {
+pub fn default_we_workshop_root() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1339,9 +1318,10 @@ fn parse_we_color_value(value: &JsonValue) -> Option<Color> {
 
     let object = value.as_object()?;
     if let Some(inner) = object.get("value")
-        && let Some(color) = parse_we_color_value(inner) {
-            return Some(color);
-        }
+        && let Some(color) = parse_we_color_value(inner)
+    {
+        return Some(color);
+    }
     if let Some(text) = object.get("value").and_then(|inner| inner.as_str())
         && let Some(color) = parse_we_color_text(text)
     {
@@ -1424,9 +1404,32 @@ fn to_rgba(image: DynamicImage) -> RgbaImage {
 }
 
 fn ensure_gstreamer() -> Result<()> {
-    let result = GST_INIT.get_or_init(|| gst::init().map_err(|error| error.to_string()));
+    let result = GST_INIT.get_or_init(|| {
+        gst::init().map_err(|error| error.to_string())?;
+        demote_hw_video_decoders();
+        Ok(())
+    });
     match result {
         Ok(()) => Ok(()),
         Err(error) => Err(anyhow!("failed to initialize gstreamer: {error}")),
+    }
+}
+
+/// Demote VA-API hardware video decoders so playbin prefers software decoders.
+/// Hardware decoders output to GPU memory which cannot be directly converted to
+/// the BGRA format needed by the appsink.
+fn demote_hw_video_decoders() {
+    for name in [
+        "vah264dec",
+        "vah265dec",
+        "vavp8dec",
+        "vavp9dec",
+        "vaav1dec",
+        "vampeg2dec",
+        "vajpegdec",
+    ] {
+        if let Some(factory) = gst::ElementFactory::find(name) {
+            factory.set_rank(gst::Rank::MARGINAL);
+        }
     }
 }

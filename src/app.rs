@@ -28,7 +28,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-use crate::scene::{PointerState, SceneRuntime};
+use crate::scene::{PointerState, SceneRuntime, default_we_workshop_root, scan_we_projects};
 use crate::tray::{TrayCommand, TrayInitialState, TrayRuntime};
 
 pub struct App {
@@ -51,13 +51,12 @@ pub struct App {
 
 impl App {
     pub fn new(scene: SceneRuntime) -> Result<Self> {
+        let we_projects = scan_we_projects(&default_we_workshop_root()).unwrap_or_default();
         let tray = TrayRuntime::spawn(TrayInitialState {
             paused: false,
             muted: scene.muted(),
-            interactive: scene.interactive(),
             pause_when_fullscreen: scene.pause_when_fullscreen(),
-            current_preset: scene.current_preset(),
-            idle_preset: scene.idle_preset(),
+            we_projects,
         })?;
 
         Ok(Self {
@@ -286,14 +285,15 @@ impl App {
     fn handle_tray_commands(&mut self) -> Result<()> {
         while let Ok(command) = self.tray_rx.try_recv() {
             match command {
-                TrayCommand::SetPreset(preset) => {
-                    self.scene.set_preset(preset);
-                    self.render_now();
-                }
-                TrayCommand::SetScreensaver(preset) => {
-                    self.scene.set_idle_preset(preset);
-                    self.render_now();
-                }
+                TrayCommand::SetWeProject(path) => match SceneRuntime::from_we_project(&path) {
+                    Ok(scene) => {
+                        self.scene = scene;
+                        self.render_now();
+                    }
+                    Err(error) => {
+                        eprintln!("failed to load WE project {}: {error:#}", path.display());
+                    }
+                },
                 TrayCommand::TogglePause(paused) => {
                     self.manual_paused = paused;
                     let effective_paused = self.effective_paused(Instant::now());
@@ -301,10 +301,6 @@ impl App {
                 }
                 TrayCommand::ToggleMute(muted) => {
                     self.scene.set_muted(muted);
-                }
-                TrayCommand::ToggleInteractive(interactive) => {
-                    self.scene.set_interactive(interactive);
-                    self.render_now();
                 }
                 TrayCommand::TogglePauseWhenFullscreen(enabled) => {
                     self.scene.set_pause_when_fullscreen(enabled);

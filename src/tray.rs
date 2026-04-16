@@ -5,15 +5,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use anyhow::Result;
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 
-use crate::scene::{NewSceneArgs, Preset, TemplateKind, write_scene_template};
+use crate::scene::WeCandidate;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
-    SetPreset(Preset),
-    SetScreensaver(Option<Preset>),
+    SetWeProject(PathBuf),
     TogglePause(bool),
     ToggleMute(bool),
-    ToggleInteractive(bool),
     TogglePauseWhenFullscreen(bool),
     TakeScreenshot,
     Quit,
@@ -36,20 +34,16 @@ impl TrayRuntime {
 pub struct TrayInitialState {
     pub paused: bool,
     pub muted: bool,
-    pub interactive: bool,
     pub pause_when_fullscreen: bool,
-    pub current_preset: Option<Preset>,
-    pub idle_preset: Option<Preset>,
+    pub we_projects: Vec<WeCandidate>,
 }
 
 struct WallpaperTray {
     sender: Sender<TrayCommand>,
     paused: bool,
     muted: bool,
-    interactive: bool,
     pause_when_fullscreen: bool,
-    current_preset: Option<Preset>,
-    idle_preset: Option<Preset>,
+    we_projects: Vec<WeCandidate>,
 }
 
 impl WallpaperTray {
@@ -58,10 +52,8 @@ impl WallpaperTray {
             sender,
             paused: initial.paused,
             muted: initial.muted,
-            interactive: initial.interactive,
             pause_when_fullscreen: initial.pause_when_fullscreen,
-            current_preset: initial.current_preset,
-            idle_preset: initial.idle_preset,
+            we_projects: initial.we_projects,
         }
     }
 
@@ -106,30 +98,11 @@ impl ksni::Tray for WallpaperTray {
             SubMenu {
                 label: "Change Wallpaper".into(),
                 icon_name: "preferences-desktop-wallpaper".into(),
-                submenu: vec![
-                    SubMenu {
-                        label: "Recent Wallpapers".into(),
-                        submenu: vec![
-                            preset_item(Preset::Aurora, self.current_preset),
-                            preset_item(Preset::Plasma, self.current_preset),
-                            preset_item(Preset::Ripple, self.current_preset),
-                        ],
-                        ..Default::default()
-                    }
-                    .into(),
-                ],
-                ..Default::default()
-            }
-            .into(),
-            SubMenu {
-                label: "Change Screensaver".into(),
-                icon_name: "preferences-desktop-screensaver".into(),
-                submenu: vec![
-                    screensaver_item("Disabled", None, self.idle_preset),
-                    screensaver_item("Aurora", Some(Preset::Aurora), self.idle_preset),
-                    screensaver_item("Plasma", Some(Preset::Plasma), self.idle_preset),
-                    screensaver_item("Ripple", Some(Preset::Ripple), self.idle_preset),
-                ],
+                submenu: self
+                    .we_projects
+                    .iter()
+                    .map(we_project_item)
+                    .collect(),
                 ..Default::default()
             }
             .into(),
@@ -142,29 +115,10 @@ impl ksni::Tray for WallpaperTray {
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: "Create Wallpaper".into(),
-                icon_name: "document-new".into(),
-                activate: Box::new(|_| {
-                    create_template_file();
-                }),
-                ..Default::default()
-            }
-            .into(),
             SubMenu {
                 label: "Settings".into(),
                 icon_name: "preferences-system".into(),
                 submenu: vec![
-                    CheckmarkItem {
-                        label: "Interactive Wallpapers".into(),
-                        checked: self.interactive,
-                        activate: Box::new(|this: &mut WallpaperTray| {
-                            this.interactive = !this.interactive;
-                            this.send(TrayCommand::ToggleInteractive(this.interactive));
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
                     CheckmarkItem {
                         label: "Pause While Playing Games".into(),
                         checked: self.pause_when_fullscreen,
@@ -235,38 +189,13 @@ impl ksni::Tray for WallpaperTray {
     }
 }
 
-fn preset_item(preset: Preset, current: Option<Preset>) -> ksni::MenuItem<WallpaperTray> {
-    let label = match preset {
-        Preset::Aurora => "Aurora",
-        Preset::Plasma => "Plasma",
-        Preset::Ripple => "Ripple",
-    };
-    let active = current == Some(preset);
-    CheckmarkItem {
-        label: label.into(),
-        checked: active,
-        activate: Box::new(move |this: &mut WallpaperTray| {
-            this.current_preset = Some(preset);
-            this.send(TrayCommand::SetPreset(preset));
-        }),
-        ..Default::default()
-    }
-    .into()
-}
-
-fn screensaver_item(
-    label: &str,
-    preset: Option<Preset>,
-    current: Option<Preset>,
-) -> ksni::MenuItem<WallpaperTray> {
-    let active = preset == current;
-    let label = label.to_string();
-    CheckmarkItem {
+fn we_project_item(candidate: &WeCandidate) -> ksni::MenuItem<WallpaperTray> {
+    let label = candidate.title.clone();
+    let project_path = candidate.project_path.clone();
+    StandardItem {
         label,
-        checked: active,
         activate: Box::new(move |this: &mut WallpaperTray| {
-            this.idle_preset = preset;
-            this.send(TrayCommand::SetScreensaver(preset));
+            this.send(TrayCommand::SetWeProject(project_path.clone()));
         }),
         ..Default::default()
     }
@@ -275,25 +204,4 @@ fn screensaver_item(
 
 fn open_external(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
-}
-
-fn create_template_file() {
-    let path = default_template_path();
-    if let Err(error) = write_scene_template(&NewSceneArgs {
-        path: path.clone(),
-        kind: TemplateKind::Preset,
-        source: None,
-        preset: Preset::Aurora,
-    }) {
-        eprintln!("failed to create scene template: {error:#}");
-        return;
-    }
-    let _ = Command::new("xdg-open").arg(path).spawn();
-}
-
-fn default_template_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("wallpaper-engine-scene.toml")
 }
