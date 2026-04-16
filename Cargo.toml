@@ -1,0 +1,19 @@
+[package]
+name = "wallpaper-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+image = { version = "0.25", default-features = true }
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.13"
+toml = "0.8"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
