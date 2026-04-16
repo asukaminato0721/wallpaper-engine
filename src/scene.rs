@@ -196,6 +196,8 @@ pub struct SceneRuntime {
     background: Color,
     tint_strength: f32,
     pause_when_fullscreen: bool,
+    muted: bool,
+    paused: bool,
 }
 
 impl SceneRuntime {
@@ -217,6 +219,8 @@ impl SceneRuntime {
                 background: Color::from_str("#07111e")?,
                 tint_strength: 0.0,
                 pause_when_fullscreen: false,
+                muted: false,
+                paused: false,
             }
         };
 
@@ -327,6 +331,8 @@ impl SceneRuntime {
                 .unwrap_or(Color::from_str("#07111e").expect("valid built-in color")),
             tint_strength: file.tint_strength.unwrap_or(0.0).clamp(0.0, 1.0),
             pause_when_fullscreen: file.pause_when_fullscreen.unwrap_or(false),
+            muted: false,
+            paused: false,
         })
     }
 
@@ -336,6 +342,60 @@ impl SceneRuntime {
 
     pub fn pause_when_fullscreen(&self) -> bool {
         self.pause_when_fullscreen
+    }
+
+    pub fn set_pause_when_fullscreen(&mut self, enabled: bool) {
+        self.pause_when_fullscreen = enabled;
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    pub fn set_interactive(&mut self, enabled: bool) {
+        self.interactive = enabled;
+    }
+
+    pub fn idle_preset(&self) -> Option<Preset> {
+        self.idle_preset
+    }
+
+    pub fn set_idle_preset(&mut self, preset: Option<Preset>) {
+        self.idle_preset = preset;
+        if preset.is_some() && self.idle_timeout.is_none() {
+            self.idle_timeout = Some(Duration::from_secs(300));
+        }
+    }
+
+    pub fn current_preset(&self) -> Option<Preset> {
+        match &self.source {
+            SourceRuntime::Preset(source) => Some(source.preset),
+            _ => None,
+        }
+    }
+
+    pub fn set_preset(&mut self, preset: Preset) {
+        self.source = SourceRuntime::Preset(PresetSource { preset });
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted == muted {
+            return;
+        }
+        self.muted = muted;
+        self.source.set_muted(muted);
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        self.source.set_paused(paused);
     }
 
     pub fn idle_active(&self, idle_for: Duration) -> bool {
@@ -535,6 +595,18 @@ impl SourceRuntime {
         }
     }
 
+    fn set_muted(&mut self, muted: bool) {
+        if let SourceRuntime::Video(video) = self {
+            video.set_muted(muted);
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if let SourceRuntime::Video(video) = self {
+            video.set_paused(paused);
+        }
+    }
+
     fn render(&mut self, pixels: &mut [u32], request: &RenderRequest) {
         match self {
             SourceRuntime::Preset(source) => render_preset(source, pixels, request, false),
@@ -630,11 +702,9 @@ impl VideoSource {
             .drop(true)
             .sync(false)
             .build();
-        let audio_sink = gst::ElementFactory::make("fakesink").build()?;
         let pipeline = gst::ElementFactory::make("playbin")
             .property("uri", uri.as_str())
             .property("video-sink", &sink)
-            .property("audio-sink", &audio_sink)
             .build()?
             .dynamic_cast::<gst::Pipeline>()
             .map_err(|_| anyhow!("playbin is not a pipeline"))?;
@@ -650,6 +720,19 @@ impl VideoSource {
             latest_frame: None,
             failed: false,
         })
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.pipeline.set_property("mute", muted);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let state = if paused {
+            gst::State::Paused
+        } else {
+            gst::State::Playing
+        };
+        let _ = self.pipeline.set_state(state);
     }
 
     fn update(&mut self) {

@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::process::Command;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use image::{ImageBuffer, Rgba};
 use memmap2::MmapMut;
 use tempfile::tempfile;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -27,6 +29,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use crate::scene::{PointerState, SceneRuntime};
+use crate::tray::{TrayCommand, TrayInitialState, TrayRuntime};
 
 pub struct App {
     scene: SceneRuntime,
@@ -40,12 +43,24 @@ pub struct App {
     pointer: Option<WlPointer>,
     pointer_state: PointerTracker,
     pause_state: PauseState,
+    tray_rx: Receiver<TrayCommand>,
+    manual_paused: bool,
+    should_exit: bool,
     start: Instant,
 }
 
 impl App {
-    pub fn new(scene: SceneRuntime) -> Self {
-        Self {
+    pub fn new(scene: SceneRuntime) -> Result<Self> {
+        let tray = TrayRuntime::spawn(TrayInitialState {
+            paused: false,
+            muted: scene.muted(),
+            interactive: scene.interactive(),
+            pause_when_fullscreen: scene.pause_when_fullscreen(),
+            current_preset: scene.current_preset(),
+            idle_preset: scene.idle_preset(),
+        })?;
+
+        Ok(Self {
             pause_state: PauseState::new(scene.pause_when_fullscreen()),
             scene,
             qh: None,
@@ -57,8 +72,11 @@ impl App {
             seat: None,
             pointer: None,
             pointer_state: PointerTracker::new(),
+            tray_rx: tray.receiver,
+            manual_paused: false,
+            should_exit: false,
             start: Instant::now(),
-        }
+        })
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -96,11 +114,14 @@ impl App {
             self.ensure_wallpaper(output_id)?;
         }
 
-        loop {
+        while !self.should_exit {
             event_queue
                 .blocking_dispatch(self)
                 .context("Wayland event loop failed")?;
+            self.handle_tray_commands()?;
         }
+
+        Ok(())
     }
 
     fn bind_existing_globals(&mut self, globals: &GlobalList, qh: &QueueHandle<Self>) {
@@ -188,8 +209,9 @@ impl App {
 
     fn redraw(&mut self, output_id: u32) -> Result<()> {
         let now = Instant::now();
+        self.handle_tray_commands()?;
         self.scene.update();
-        let paused = self.pause_state.poll(now);
+        let paused = self.effective_paused(now);
         let qh = self.qh.clone().context("missing queue handle")?;
         let shm = self.shm.clone().context("missing shm")?;
         let wallpaper = self
@@ -257,6 +279,92 @@ impl App {
         wallpaper.request_frame(&qh);
         surface.commit();
         wallpaper.last_render = Some(now);
+
+        Ok(())
+    }
+
+    fn handle_tray_commands(&mut self) -> Result<()> {
+        while let Ok(command) = self.tray_rx.try_recv() {
+            match command {
+                TrayCommand::SetPreset(preset) => {
+                    self.scene.set_preset(preset);
+                    self.render_now();
+                }
+                TrayCommand::SetScreensaver(preset) => {
+                    self.scene.set_idle_preset(preset);
+                    self.render_now();
+                }
+                TrayCommand::TogglePause(paused) => {
+                    self.manual_paused = paused;
+                    let effective_paused = self.effective_paused(Instant::now());
+                    self.scene.set_paused(effective_paused);
+                }
+                TrayCommand::ToggleMute(muted) => {
+                    self.scene.set_muted(muted);
+                }
+                TrayCommand::ToggleInteractive(interactive) => {
+                    self.scene.set_interactive(interactive);
+                    self.render_now();
+                }
+                TrayCommand::TogglePauseWhenFullscreen(enabled) => {
+                    self.scene.set_pause_when_fullscreen(enabled);
+                    self.pause_state.set_enabled(enabled);
+                }
+                TrayCommand::TakeScreenshot => {
+                    self.take_screenshot()?;
+                }
+                TrayCommand::Quit => {
+                    self.should_exit = true;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn effective_paused(&mut self, now: Instant) -> bool {
+        let paused = self.manual_paused || self.pause_state.poll(now);
+        self.scene.set_paused(paused);
+        paused
+    }
+
+    fn render_now(&mut self) {
+        for wallpaper in self.wallpapers.values_mut() {
+            wallpaper.last_render = None;
+        }
+    }
+
+    fn take_screenshot(&mut self) -> Result<()> {
+        let time = Instant::now();
+        let idle = self
+            .scene
+            .idle_active(self.pointer_state.last_input.elapsed());
+        let output_ids: Vec<u32> = self.wallpapers.keys().copied().collect();
+        let base_dir = screenshot_dir();
+
+        for output_id in output_ids {
+            let Some(wallpaper) = self.wallpapers.get(&output_id) else {
+                continue;
+            };
+            if wallpaper.width == 0 || wallpaper.height == 0 {
+                continue;
+            }
+
+            let width = wallpaper.width;
+            let height = wallpaper.height;
+            let pointer = self.pointer_state.for_output(output_id);
+            let mut pixels = vec![0u32; (width as usize) * (height as usize)];
+            self.scene.render(
+                &mut pixels,
+                width,
+                height,
+                (time - self.start).as_secs_f32(),
+                pointer,
+                idle,
+            );
+            write_png(&base_dir, output_id, width, height, &pixels)?;
+        }
 
         Ok(())
     }
@@ -366,6 +474,48 @@ impl PauseState {
         let stdout = String::from_utf8(output.stdout).context("invalid qdbus6 output")?;
         Ok(stdout.contains("fullscreen: true"))
     }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.cached = false;
+        self.last_check = None;
+    }
+}
+
+fn screenshot_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join("Pictures")
+}
+
+fn write_png(
+    base_dir: &std::path::Path,
+    output_id: u32,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+) -> Result<()> {
+    std::fs::create_dir_all(base_dir)
+        .with_context(|| format!("failed to create {}", base_dir.display()))?;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before unix epoch")?
+        .as_secs();
+    let path = base_dir.join(format!("wallpaper-engine-{timestamp}-{output_id}.png"));
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for pixel in pixels {
+        let bytes = pixel.to_be_bytes();
+        rgba.extend_from_slice(&[bytes[1], bytes[2], bytes[3], bytes[0]]);
+    }
+
+    let image = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)
+        .ok_or_else(|| anyhow::anyhow!("failed to assemble screenshot buffer"))?;
+    image
+        .save(&path)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
 }
 
 struct WallpaperSurface {
