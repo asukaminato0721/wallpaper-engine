@@ -12,6 +12,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use image::{DynamicImage, ImageReader, RgbaImage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value as JsonValue;
 
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -37,34 +38,14 @@ pub enum Command {
 pub struct RunArgs {
     #[arg(long)]
     pub scene: Option<PathBuf>,
+    #[arg(long)]
+    pub we_project: Option<PathBuf>,
     #[arg(long, value_enum)]
     pub preset: Option<Preset>,
     #[arg(long)]
     pub image: Option<PathBuf>,
     #[arg(long)]
     pub video: Option<PathBuf>,
-    #[arg(long)]
-    pub fps: Option<u32>,
-    #[arg(long)]
-    pub speed: Option<f32>,
-    #[arg(long)]
-    pub saturation: Option<f32>,
-    #[arg(long)]
-    pub accent: Option<String>,
-    #[arg(long)]
-    pub accent_secondary: Option<String>,
-    #[arg(long)]
-    pub background: Option<String>,
-    #[arg(long)]
-    pub tint_strength: Option<f32>,
-    #[arg(long)]
-    pub interactive: bool,
-    #[arg(long)]
-    pub pause_when_fullscreen: bool,
-    #[arg(long)]
-    pub idle_timeout_secs: Option<u64>,
-    #[arg(long, value_enum)]
-    pub idle_preset: Option<Preset>,
 }
 
 #[derive(Debug, Args)]
@@ -202,78 +183,48 @@ pub struct SceneRuntime {
 
 impl SceneRuntime {
     pub fn from_run_args(args: &RunArgs) -> Result<Self> {
-        let base = if let Some(path) = args.scene.as_ref() {
-            Self::from_scene_file(path)?
-        } else {
-            let source = load_source_from_cli(args)?;
-            Self {
-                source,
-                idle_preset: None,
-                frame_interval: Duration::from_secs_f64(1.0 / 60.0),
-                idle_timeout: None,
-                speed: 1.0,
-                saturation: 1.0,
-                interactive: false,
-                accent: Color::from_str("#6be3ff")?,
-                accent_secondary: Color::from_str("#8b5cf6")?,
-                background: Color::from_str("#07111e")?,
-                tint_strength: 0.0,
-                pause_when_fullscreen: false,
-                muted: false,
-                paused: false,
-            }
-        };
+        let source_inputs = [
+            args.scene.is_some(),
+            args.we_project.is_some(),
+            args.preset.is_some(),
+            args.image.is_some(),
+            args.video.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
 
-        let mut scene = base;
-
-        if let Some(fps) = args.fps {
-            if fps == 0 {
-                bail!("fps must be greater than zero");
-            }
-            scene.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        }
-        if let Some(speed) = args.speed {
-            if speed <= 0.0 {
-                bail!("speed must be greater than zero");
-            }
-            scene.speed = speed;
-        }
-        if let Some(saturation) = args.saturation {
-            if saturation <= 0.0 {
-                bail!("saturation must be greater than zero");
-            }
-            scene.saturation = saturation;
-        }
-        if let Some(color) = args.accent.as_deref() {
-            scene.accent = Color::from_str(color)?;
-        }
-        if let Some(color) = args.accent_secondary.as_deref() {
-            scene.accent_secondary = Color::from_str(color)?;
-        }
-        if let Some(color) = args.background.as_deref() {
-            scene.background = Color::from_str(color)?;
-        }
-        if let Some(strength) = args.tint_strength {
-            scene.tint_strength = strength.clamp(0.0, 1.0);
-        }
-        if args.interactive {
-            scene.interactive = true;
-        }
-        if args.pause_when_fullscreen {
-            scene.pause_when_fullscreen = true;
-        }
-        if let Some(timeout) = args.idle_timeout_secs {
-            scene.idle_timeout = Some(Duration::from_secs(timeout));
-        }
-        if let Some(idle_preset) = args.idle_preset {
-            scene.idle_preset = Some(idle_preset);
+        if source_inputs > 1 {
+            bail!("choose only one of --scene, --we-project, --preset, --image, or --video");
         }
 
-        if args.scene.is_some() && any_source_override(args) {
-            scene.source = load_source_from_cli(args)?;
+        if let Some(path) = args.scene.as_ref() {
+            return Self::from_scene_file(path);
+        }
+        if let Some(path) = args.we_project.as_ref() {
+            return Self::from_we_project(path);
         }
 
-        Ok(scene)
+        Ok(Self::from_source(load_source_from_cli(args)?))
+    }
+
+    fn from_source(source: SourceRuntime) -> Self {
+        Self {
+            source,
+            idle_preset: None,
+            frame_interval: Duration::from_secs_f64(1.0 / 60.0),
+            idle_timeout: None,
+            speed: 1.0,
+            saturation: 1.0,
+            interactive: false,
+            accent: Color::from_str("#6be3ff").expect("valid built-in color"),
+            accent_secondary: Color::from_str("#8b5cf6").expect("valid built-in color"),
+            background: Color::from_str("#07111e").expect("valid built-in color"),
+            tint_strength: 0.0,
+            pause_when_fullscreen: false,
+            muted: false,
+            paused: false,
+        }
     }
 
     fn from_scene_file(path: &Path) -> Result<Self> {
@@ -336,6 +287,86 @@ impl SceneRuntime {
         })
     }
 
+    fn from_we_project(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!("failed to read Wallpaper Engine project {}", path.display())
+        })?;
+        let project: WeProject = serde_json::from_str(&text)
+            .with_context(|| format!("invalid Wallpaper Engine project {}", path.display()))?;
+        let project_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let source = match project.kind.as_str() {
+            "video" => {
+                let file = project
+                    .file
+                    .clone()
+                    .context("Wallpaper Engine video project is missing its file field")?;
+                SourceRuntime::Video(VideoSource::load(resolve_scene_path(
+                    PathBuf::from(file),
+                    &project_dir,
+                ))?)
+            }
+            "web" => {
+                let file = project
+                    .file
+                    .clone()
+                    .context("Wallpaper Engine web project is missing its file field")?;
+                eprintln!(
+                    "web Wallpaper Engine project detected; rendering a compatibility placeholder for {} until embedded HTML runtime support is implemented",
+                    file
+                );
+                SourceRuntime::Web(WebSource::new(
+                    resolve_scene_path(PathBuf::from(file), &project_dir),
+                    project
+                        .general
+                        .as_ref()
+                        .and_then(|general| general.properties.clone()),
+                    project
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Wallpaper Engine Web Project".into()),
+                ))
+            }
+            "scene" => bail!(
+                "Wallpaper Engine scene projects use packaged scene assets and are not supported directly; import video/web projects or convert the scene first"
+            ),
+            "application" => bail!(
+                "Wallpaper Engine application projects are external executables and are not supported by this engine"
+            ),
+            other => bail!("unsupported Wallpaper Engine project type: {other}"),
+        };
+
+        let mut runtime = Self {
+            source,
+            idle_preset: Some(Preset::Aurora),
+            frame_interval: Duration::from_secs_f64(1.0 / 60.0),
+            idle_timeout: Some(Duration::from_secs(300)),
+            speed: 1.0,
+            saturation: 1.0,
+            interactive: project.kind == "web",
+            accent: Color::from_str("#6be3ff")?,
+            accent_secondary: Color::from_str("#8b5cf6")?,
+            background: Color::from_str("#07111e")?,
+            tint_strength: if project.kind == "video" { 0.08 } else { 0.15 },
+            pause_when_fullscreen: true,
+            muted: false,
+            paused: false,
+        };
+
+        if let Some(fps) = project.fps
+            && fps > 0 {
+                runtime.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            }
+        if let Some(general) = project.general.as_ref() {
+            runtime.apply_we_general(general);
+        }
+
+        Ok(runtime)
+    }
+
     pub fn frame_interval(&self) -> Duration {
         self.frame_interval
     }
@@ -396,6 +427,27 @@ impl SceneRuntime {
         }
         self.paused = paused;
         self.source.set_paused(paused);
+    }
+
+    fn apply_we_general(&mut self, general: &WeGeneral) {
+        if let Some(properties) = general.properties.as_ref() {
+            if let Some(color) =
+                extract_color_property(properties, &["schemecolor", "primarycolor", "accent"])
+            {
+                self.accent = color;
+            }
+            if let Some(color) = extract_color_property(
+                properties,
+                &["secondarycolor", "secondary", "highlightcolor"],
+            ) {
+                self.accent_secondary = color;
+            }
+            if let Some(color) =
+                extract_color_property(properties, &["background", "backgroundcolor"])
+            {
+                self.background = color;
+            }
+        }
     }
 
     pub fn idle_active(&self, idle_for: Duration) -> bool {
@@ -468,8 +520,19 @@ enum SceneKind {
     Video,
 }
 
-fn any_source_override(args: &RunArgs) -> bool {
-    args.preset.is_some() || args.image.is_some() || args.video.is_some()
+#[derive(Debug, Deserialize)]
+struct WeProject {
+    #[serde(rename = "type")]
+    kind: String,
+    file: Option<String>,
+    title: Option<String>,
+    fps: Option<u32>,
+    general: Option<WeGeneral>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WeGeneral {
+    properties: Option<JsonValue>,
 }
 
 fn load_source_from_cli(args: &RunArgs) -> Result<SourceRuntime> {
@@ -586,6 +649,7 @@ enum SourceRuntime {
     Preset(PresetSource),
     Image(ImageSource),
     Video(VideoSource),
+    Web(WebSource),
 }
 
 impl SourceRuntime {
@@ -612,6 +676,7 @@ impl SourceRuntime {
             SourceRuntime::Preset(source) => render_preset(source, pixels, request, false),
             SourceRuntime::Image(source) => source.render(pixels, request),
             SourceRuntime::Video(source) => source.render(pixels, request),
+            SourceRuntime::Web(source) => source.render(pixels, request),
         }
     }
 }
@@ -685,6 +750,66 @@ struct VideoSource {
     sink: gst_app::AppSink,
     latest_frame: Option<VideoFrame>,
     failed: bool,
+}
+
+#[derive(Debug)]
+struct WebSource {
+    entry_path: PathBuf,
+    title: String,
+    properties: Option<JsonValue>,
+}
+
+impl WebSource {
+    fn new(entry_path: PathBuf, properties: Option<JsonValue>, title: String) -> Self {
+        Self {
+            entry_path,
+            title,
+            properties,
+        }
+    }
+
+    fn render(&self, target: &mut [u32], request: &RenderRequest) {
+        let property_count = self
+            .properties
+            .as_ref()
+            .and_then(|value| value.as_object().map(|map| map.len()))
+            .unwrap_or(0) as f32;
+        let title_factor = (self.title.len() as f32 / 24.0).clamp(0.2, 2.0);
+        let path_factor = (self.entry_path.to_string_lossy().len() as f32 / 32.0).clamp(0.5, 3.0);
+        let [bg_r, bg_g, bg_b] = request.palette.background.as_rgb();
+        let [accent_r, accent_g, accent_b] = request.palette.accent.as_rgb();
+        let [secondary_r, secondary_g, secondary_b] = request.palette.accent_secondary.as_rgb();
+        let (pointer_x, pointer_y, pressed) = pointer_components(request.pointer);
+        let width = request.width.max(1);
+        let height = request.height.max(1);
+
+        for y in 0..request.height {
+            let v = y as f32 / height as f32;
+            for x in 0..request.width {
+                let u = x as f32 / width as f32;
+                let wave = ((u * (8.0 + property_count)) + request.time * 0.35 + pointer_x * 2.0)
+                    .sin()
+                    * 0.5
+                    + 0.5;
+                let scan = ((v * (10.0 + title_factor)) - request.time * 0.2 + pointer_y * 2.0)
+                    .cos()
+                    * 0.5
+                    + 0.5;
+                let grid = ((((u + v) * (12.0 + path_factor)) + request.time * 0.15).sin() * 0.5
+                    + 0.5)
+                    * (0.75 + 0.25 * pressed);
+                let base = [bg_r * 0.85 + 0.04, bg_g * 0.9 + 0.05, bg_b * 1.1 + 0.07];
+                let overlay = [
+                    accent_r * (0.55 + 0.35 * wave) + secondary_r * 0.15 * scan,
+                    accent_g * (0.45 + 0.35 * scan) + secondary_g * 0.10 * wave,
+                    accent_b * 0.3 + secondary_b * (0.4 + 0.45 * grid),
+                ];
+                let rgb = mix(base, overlay, 0.3 + 0.45 * grid);
+                target[(y * request.width + x) as usize] =
+                    pack_argb(saturate(rgb, request.saturation));
+            }
+        }
+    }
 }
 
 impl VideoSource {
@@ -1036,6 +1161,88 @@ fn sample_bgra(frame: &VideoFrame, u: f32, v: f32) -> [f32; 3] {
         frame.pixels[index + 1] as f32 / 255.0,
         frame.pixels[index] as f32 / 255.0,
     ]
+}
+
+fn extract_color_property(properties: &JsonValue, keys: &[&str]) -> Option<Color> {
+    let object = properties.as_object()?;
+    for (name, value) in object {
+        let normalized = name.to_ascii_lowercase();
+        if !keys.iter().any(|key| normalized.contains(key)) {
+            continue;
+        }
+        if let Some(color) = parse_we_color_value(value) {
+            return Some(color);
+        }
+    }
+    None
+}
+
+fn parse_we_color_value(value: &JsonValue) -> Option<Color> {
+    if let Some(text) = value.as_str() {
+        return parse_we_color_text(text);
+    }
+
+    if let Some(array) = value.as_array()
+        && array.len() >= 3
+    {
+        return parse_we_color_numbers(array);
+    }
+
+    let object = value.as_object()?;
+    if let Some(inner) = object.get("value")
+        && let Some(color) = parse_we_color_value(inner) {
+            return Some(color);
+        }
+    if let Some(text) = object.get("value").and_then(|inner| inner.as_str())
+        && let Some(color) = parse_we_color_text(text)
+    {
+        return Some(color);
+    }
+    if let Some(array) = object.get("value").and_then(|inner| inner.as_array())
+        && let Some(color) = parse_we_color_numbers(array)
+    {
+        return Some(color);
+    }
+    None
+}
+
+fn parse_we_color_text(text: &str) -> Option<Color> {
+    if let Ok(color) = Color::from_str(text) {
+        return Some(color);
+    }
+
+    let components: Vec<f32> = text
+        .split_whitespace()
+        .filter_map(|part| part.parse::<f32>().ok())
+        .collect();
+    if components.len() >= 3 {
+        return Some(normalize_color_components(
+            components[0],
+            components[1],
+            components[2],
+        ));
+    }
+
+    None
+}
+
+fn parse_we_color_numbers(values: &[JsonValue]) -> Option<Color> {
+    let r = values.first()?.as_f64()? as f32;
+    let g = values.get(1)?.as_f64()? as f32;
+    let b = values.get(2)?.as_f64()? as f32;
+    Some(normalize_color_components(r, g, b))
+}
+
+fn normalize_color_components(r: f32, g: f32, b: f32) -> Color {
+    if r > 1.0 || g > 1.0 || b > 1.0 {
+        Color::new(
+            (r / 255.0).clamp(0.0, 1.0),
+            (g / 255.0).clamp(0.0, 1.0),
+            (b / 255.0).clamp(0.0, 1.0),
+        )
+    } else {
+        Color::new(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+    }
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
